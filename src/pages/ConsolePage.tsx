@@ -159,6 +159,82 @@ export function ConsolePage() {
   }, []);
 
   /**
+   * Export visible console logs (events, conversation items, memory, coords)
+   * Each realtime event is written as:
+   * <source>
+   * <event.type>
+   * <json event object>
+   * <formatted time>
+   */
+  const exportLogs = useCallback(() => {
+    const lines: string[] = [];
+
+    // Header metadata
+    lines.push(`exportedAt: ${new Date().toISOString()}`);
+    lines.push(`startTime: ${startTimeRef.current}`);
+    lines.push('');
+
+    // Events: source, event type, event JSON, formatted time
+    const sanitizeEvent = (eventObj: { [key: string]: any }) => {
+      const e: { [key: string]: any } = { ...eventObj };
+      try {
+        // Known large fields: trim audio and delta blobs
+        if (e.type === 'input_audio_buffer.append' && e.audio) {
+          const len =
+            typeof e.audio === 'string'
+              ? e.audio.length
+              : JSON.stringify(e.audio).length;
+          e.audio = `[trimmed: ${len} bytes]`;
+        } else if (e.type === 'response.audio.delta' && e.delta) {
+          const len =
+            typeof e.delta === 'string'
+              ? e.delta.length
+              : JSON.stringify(e.delta).length;
+          e.delta = `[trimmed: ${len} bytes]`;
+        } else {
+          // Generic trimming: any string > 1024 chars becomes trimmed
+          for (const k of Object.keys(e)) {
+            const v = e[k];
+            if (typeof v === 'string' && v.length > 1024) {
+              e[k] = `[trimmed: ${v.length} bytes]`;
+            }
+          }
+        }
+      } catch (err) {
+        // ignore sanitize errors
+      }
+      return e;
+    };
+
+    for (const ev of realtimeEvents) {
+      lines.push(ev.source);
+      lines.push(ev.event?.type || '(unknown)');
+      const sanitized = sanitizeEvent(ev.event || {});
+      lines.push(JSON.stringify(sanitized, null, 2));
+      lines.push(formatTime(ev.time));
+      lines.push('');
+    }
+
+    // Conversation items
+    lines.push('--- conversation items ---');
+    lines.push(JSON.stringify(items, null, 2));
+
+    const content = lines.join('\n');
+
+    const blob = new Blob([content], {
+      type: 'text/plain',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `realtime-console-logs-${new Date().toISOString()}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [realtimeEvents, items, memoryKv, coords, formatTime]);
+
+  /**
    * Connect to conversation:
    * WavRecorder taks speech input, WavStreamPlayer output, client is API client
    */
@@ -377,7 +453,12 @@ export function ConsolePage() {
     const client = clientRef.current;
 
     // Set instructions
-    client.updateSession({ instructions: instructions });
+    // Encourage the model to use the web_search_snippet tool for recent/factual queries.
+    client.updateSession({
+      instructions:
+        instructions +
+        '\n\nWhen answering factual or recent-event questions, call the tool named `web_search_snippet` with a single parameter `q` containing the query. Use the returned snippet or results when available.'
+    });
     // Set transcription, otherwise we don't get user transcriptions back
     client.updateSession({ input_audio_transcription: { model: 'whisper-1' } });
 
@@ -455,6 +536,73 @@ export function ConsolePage() {
       }
     );
 
+    // Quick web search snippet using DuckDuckGo Instant Answer API
+    client.addTool(
+      {
+        name: 'web_search_snippet',
+        description: 'Return a short web snippet for a query using DuckDuckGo Instant Answer.',
+        parameters: {
+          type: 'object',
+          properties: {
+            q: { type: 'string', description: 'Search query' },
+          },
+          required: ['q'],
+        },
+      },
+      async ({ q }: { [key: string]: any }) => {
+        try {
+          const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(
+            q
+          )}&format=json&no_redirect=1&no_html=1`;
+          const r = await fetch(url);
+          const j = await r.json();
+
+          // Prefer AbstractText, then RelatedTopics, then Results, then Heading
+          let snippet = j.AbstractText || '';
+          if (!snippet && Array.isArray(j.RelatedTopics) && j.RelatedTopics.length) {
+            const first = j.RelatedTopics.find((t: any) => t.Text) || j.RelatedTopics[0];
+            snippet = first?.Text || '';
+          }
+          // If still empty, try Results (search results provided by DDG JSON)
+          if (!snippet && Array.isArray(j.Results) && j.Results.length) {
+            const first = j.Results[0];
+            snippet = first?.Text || first?.Result || first?.Title || '';
+          }
+          if (!snippet) snippet = j.Heading || '';
+
+          // Map results and related topics to simpler structures for the UI
+          const results = Array.isArray(j.Results)
+            ? j.Results.map((r: any) => ({
+                text: r.Text || r.Result || r.Title || '',
+                url: r.FirstURL || r.FirstURL || '',
+              }))
+            : [];
+
+          const related = Array.isArray(j.RelatedTopics)
+            ? j.RelatedTopics
+                .map((t: any) => {
+                  if (t.Text && t.FirstURL) return { text: t.Text, url: t.FirstURL };
+                  // some RelatedTopics are grouped
+                  if (t.Topics && Array.isArray(t.Topics)) {
+                    return t.Topics
+                      .filter((x: any) => x.Text)
+                      .map((x: any) => ({ text: x.Text, url: x.FirstURL || '' }));
+                  }
+                  return null;
+                })
+                .flat()
+                .filter(Boolean)
+            : [];
+
+          const ddgUrl = `https://duckduckgo.com/?q=${encodeURIComponent(q)}`;
+
+          return { heading: j.Heading || '', snippet, results, related, ddgUrl, raw: j };
+        } catch (err) {
+          return { ok: false, error: String(err) };
+        }
+      }
+    );
+
     // handle realtime events from client + server for event logging
     client.on('realtime.event', (realtimeEvent: RealtimeEvent) => {
       setRealtimeEvents((realtimeEvents) => {
@@ -520,6 +668,56 @@ export function ConsolePage() {
               onClick={() => resetAPIKey()}
             />
           )}
+          <Button
+            buttonStyle="flush"
+            label="export logs"
+            onClick={() => exportLogs()}
+          />
+          <Button
+            buttonStyle="flush"
+            label="web search"
+            onClick={async () => {
+              const q = prompt('Search query');
+              if (!q) return;
+              try {
+                const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(
+                  q
+                )}&format=json&no_redirect=1&no_html=1`;
+                const r = await fetch(url);
+                const j = await r.json();
+                let snippet = j.AbstractText || '';
+                if (!snippet && Array.isArray(j.RelatedTopics) && j.RelatedTopics.length) {
+                  const first = j.RelatedTopics.find((t: any) => t.Text) || j.RelatedTopics[0];
+                  snippet = first?.Text || '';
+                }
+                if (!snippet && Array.isArray(j.Results) && j.Results.length) {
+                  const first = j.Results[0];
+                  snippet = first?.Text || first?.Result || first?.Title || '';
+                }
+                const resEvent = {
+                  time: new Date().toISOString(),
+                  source: 'client' as const,
+                  event: {
+                    event_id: `evt_manual_search_${Date.now()}`,
+                    type: 'web_search_snippet_result',
+                    query: q,
+                    heading: j.Heading || '',
+                    snippet,
+                    ddgUrl: `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
+                    raw: j,
+                  },
+                };
+                setRealtimeEvents((prev) => prev.concat(resEvent));
+              } catch (err) {
+                const errEvent = {
+                  time: new Date().toISOString(),
+                  source: 'client' as const,
+                  event: { event_id: `evt_manual_search_err_${Date.now()}`, type: 'web_search_error', error: String(err) },
+                };
+                setRealtimeEvents((prev) => prev.concat(errEvent));
+              }
+            }}
+          />
         </div>
       </div>
       <div className="content-main">
